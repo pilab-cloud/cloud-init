@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/kdomanski/iso9660"
@@ -28,6 +29,8 @@ type Config struct {
 
 	networkInterfaces map[string]Interface
 	users             []User
+	writeFiles        []WriteFile
+	growpart          *GrowpartConfig
 	enableGuestAgent  bool
 	dataSourceType    string
 	ec2Meta           *EC2Metadata
@@ -98,26 +101,115 @@ func (c *Config) EnableGuestAgent() {
 	c.enableGuestAgent = true
 }
 
-func (c *Config) GenerateMetadataContent() []byte {
-	hostAndDomain := strings.SplitN(c.fqdn, ".", 2)
+// AddWriteFile appends a file entry to the cloud-init write_files section.
+func (c *Config) AddWriteFile(wf WriteFile) {
+	c.writeFiles = append(c.writeFiles, wf)
+}
 
-	m := Metadata{
-		InstanceID:    hostAndDomain[0],
-		LocalHostname: c.fqdn,
+// ConfigureStorage configures cloud-init growpart for the given devices or mountpoints.
+func (c *Config) ConfigureStorage(devices []string) {
+	if len(devices) == 0 {
+		c.growpart = nil
+		return
+	}
+	copied := append([]string(nil), devices...)
+	c.growpart = &GrowpartConfig{
+		Mode:    "auto",
+		Devices: copied,
+	}
+}
+
+func (c *Config) GenerateMetadataContent() []byte {
+	switch c.dataSourceType {
+	case string(DataSourceEC2):
+		meta := c.ec2Meta
+		if meta == nil {
+			meta = &EC2Metadata{}
+		}
+		data, _ := json.Marshal(meta)
+		return data
+	case string(DataSourceGCE):
+		meta := c.gceMetadata
+		if meta == nil {
+			meta = &GCEMetadata{}
+		}
+		data, _ := json.Marshal(meta)
+		return data
+	default:
+		hostAndDomain := strings.SplitN(c.fqdn, ".", 2)
+
+		m := Metadata{
+			InstanceID:    hostAndDomain[0],
+			LocalHostname: c.fqdn,
+		}
+
+		buf := new(bytes.Buffer)
+		_ = yaml.NewEncoder(buf).Encode(m)
+
+		return buf.Bytes()
+	}
+}
+
+func (c *Config) buildNetwork() *Network {
+	if len(c.networkInterfaces) == 0 {
+		return nil
 	}
 
-	buf := new(bytes.Buffer)
-	_ = yaml.NewEncoder(buf).Encode(m)
+	macs := make([]string, 0, len(c.networkInterfaces))
+	for mac := range c.networkInterfaces {
+		macs = append(macs, mac)
+	}
+	sort.Strings(macs)
 
-	return buf.Bytes()
+	configs := make([]NetworkConfig, 0, len(macs))
+	for i, mac := range macs {
+		iface := c.networkInterfaces[mac]
+		configs = append(configs, NetworkConfig{
+			Type:       NetworkConfigTypePhysical,
+			Name:       fmt.Sprintf("eth%d", i),
+			MACAddress: mac,
+			Subnets: []Subnet{
+				{
+					Type:        SubnetTypeStatic,
+					Address:     iface.Address,
+					Gateway:     iface.Gateway,
+					Nameservers: iface.Nameservers,
+				},
+			},
+		})
+	}
+
+	return &Network{
+		Version: 1,
+		Config:  configs,
+	}
 }
 
 func (c *Config) GenerateConfigContent() []byte {
 	cc := new(CloudConfig)
 
-	cc.Users = make([]*User, len(c.users))
-	for i, user := range c.users {
-		cc.Users[i] = &user
+	if len(c.users) > 0 {
+		cc.Users = make([]*User, len(c.users))
+		for i := range c.users {
+			user := c.users[i]
+			cc.Users[i] = &user
+		}
+	}
+
+	if len(c.writeFiles) > 0 {
+		cc.WriteFiles = make([]*WriteFile, len(c.writeFiles))
+		for i := range c.writeFiles {
+			wf := c.writeFiles[i]
+			cc.WriteFiles[i] = &wf
+		}
+	}
+
+	if c.growpart != nil {
+		cc.Growpart = c.growpart
+	}
+
+	if netCfg := c.buildNetwork(); netCfg != nil {
+		cc.Network = netCfg
 	}
 
 	if c.rootPassword != "" {
@@ -147,13 +239,42 @@ func (c *Config) GenerateConfigContent() []byte {
 // WriteISO writes the cloud-init configuration to an ISO image.
 func (c *Config) WriteISO(w io.Writer) error {
 	switch c.dataSourceType {
-	case "ec2":
+	case string(DataSourceEC2):
 		return c.writeEC2ISO(w)
-	case "gce":
+	case string(DataSourceGCE):
 		return c.writeGCEISO(w)
 	default:
-		// FIXME: wtf?
-		// return c.writeNoCloudISO(w)
+		return c.writeNoCloudISO(w)
+	}
+}
+
+func (c *Config) writeNoCloudISO(w io.Writer) error {
+	writer, err := iso9660.NewWriter()
+	if err != nil {
+		return fmt.Errorf("failed to create ISO writer: %w", err)
+	}
+	defer writer.Cleanup()
+
+	if err := writer.AddFile(bytes.NewReader(c.GenerateMetadataContent()), "meta-data"); err != nil {
+		return fmt.Errorf("failed to add meta-data: %w", err)
+	}
+
+	if err := writer.AddFile(bytes.NewReader(c.GenerateConfigContent()), "user-data"); err != nil {
+		return fmt.Errorf("failed to add user-data: %w", err)
+	}
+
+	if netCfg := c.buildNetwork(); netCfg != nil {
+		buf := new(bytes.Buffer)
+		if err := yaml.NewEncoder(buf).Encode(NetworkConfigFile{Network: *netCfg}); err != nil {
+			return fmt.Errorf("failed to marshal network-config: %w", err)
+		}
+		if err := writer.AddFile(bytes.NewReader(buf.Bytes()), "network-config"); err != nil {
+			return fmt.Errorf("failed to add network-config: %w", err)
+		}
+	}
+
+	if err := writer.WriteTo(w, VolumeName); err != nil {
+		return fmt.Errorf("failed to write NoCloud ISO image: %w", err)
 	}
 
 	return nil

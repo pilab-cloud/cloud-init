@@ -31,6 +31,26 @@ type PasswordChange struct {
 	List []string `yaml:"list"`
 }
 
+// WriteFile holds the configuration for a file written by cloud-init.
+//
+//nolint:tagliatelle // This format is required by the cloud-init metadata.
+type WriteFile struct {
+	// Path is the destination path on the guest filesystem.
+	Path string `yaml:"path"`
+	// Content is the file content.
+	Content string `yaml:"content,omitempty"`
+	// Permissions is the octal file mode string (e.g. "0644").
+	Permissions string `yaml:"permissions,omitempty"`
+	// Owner is the "user:group" owner string (e.g. "root:root").
+	Owner string `yaml:"owner,omitempty"`
+	// Encoding is the optional content encoding (e.g. "b64", "gzip").
+	Encoding string `yaml:"encoding,omitempty"`
+	// Append appends Content to an existing file rather than overwriting it.
+	Append bool `yaml:"append,omitempty"`
+	// Defer defers writing the file until final stage after users/packages exist.
+	Defer bool `yaml:"defer,omitempty"`
+}
+
 // CloudConfig holds the configuration for cloud-init.
 //
 //nolint:tagliatelle // This format is required by the cloud-init metadata.
@@ -45,7 +65,8 @@ type CloudConfig struct {
 	PackageUpgrade bool `yaml:"package_upgrade,omitempty"`
 	// RunCommands is a list of commands to run.
 	RunCommands []string `yaml:"runcmd,omitempty"`
-	// TODO: write_files
+	// WriteFiles is a list of files to write on the guest filesystem.
+	WriteFiles []*WriteFile `yaml:"write_files,omitempty"`
 	// Packages is a list of packages to install.
 	Packages []string `yaml:"packages,omitempty"`
 	// Timezone is the timezone to set.
@@ -62,6 +83,8 @@ type CloudConfig struct {
 	DisableRoot bool `yaml:"disable_root,omitempty"`
 	// Growpart is the configuration for growpart.
 	Growpart *GrowpartConfig `yaml:"growpart,omitempty"`
+	// Network holds optional inline network configuration.
+	Network *Network `yaml:"network,omitempty"`
 }
 
 // Metadata holds the metadata for cloud-init.
